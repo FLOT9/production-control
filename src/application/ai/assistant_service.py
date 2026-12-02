@@ -41,6 +41,8 @@ from src.domain.exceptions.batch import BatchNotFoundError
 from src.domain.exceptions.work_center import WorkCenterNotFoundError
 
 comparison_items = TypeAdapter(list[BatchComparisonToolItem])
+# Increment when the system prompt changes, so previous answers expire by version.
+ASSISTANT_PROMPT_VERSION = "1"
 WORK_CENTER_ID_HINT = "Укажите внутренний ID цеха, например «цех с ID 2»."
 EXPLICIT_WORK_CENTER_ID = re.compile(
     r"\b(?:цех(?:а|е|у|ом)?\s+(?:с\s+)?"
@@ -73,10 +75,12 @@ class AssistantService:
         self.model = model
         self.timeout_seconds = timeout_seconds
 
-    async def ask(self, question: str) -> AssistantResult:
+    async def ask(
+        self, question: str, *, now: datetime | None = None
+    ) -> AssistantResult:
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                return await self._ask(question, now=datetime.now(UTC))
+                return await self._ask(question, now=now or datetime.now(UTC))
         except TimeoutError as error:
             raise AssistantTimeoutError() from error
 

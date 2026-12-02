@@ -10,12 +10,15 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from pydantic import SecretStr
+from redis.exceptions import ConnectionError
 
 from src.api.exception_handlers import register_exception_handlers
 from src.api.v1.routers.assistant import router
 from src.core.config import settings
 from src.domain.exceptions.batch import BatchNotFoundError
 from src.domain.exceptions.work_center import WorkCenterNotFoundError
+from src.storage.assistant_cache import AssistantCache
+from src.storage.rate_limiter import RateLimit, RateLimitDecision
 
 
 class AssistantApiTests(TestCase):
@@ -81,6 +84,7 @@ class AssistantApiTests(TestCase):
         self.model.bind_tools.return_value = self.bound
         self.model._client.aclose = AsyncMock()
         for target, value in (
+            ("rate_limit_enabled", True),
             ("assistant_local_enabled", False),
             ("assistant_api_key", SecretStr("client-test-key")),
             ("gigachat_auth_key", SecretStr("provider-test-key")),
@@ -88,7 +92,16 @@ class AssistantApiTests(TestCase):
             p = patch.object(settings, target, value)
             p.start()
             self.addCleanup(p.stop)
+        self.quota = AsyncMock(return_value=RateLimitDecision(True, 0))
+        self.cache = AsyncMock(spec=AssistantCache)
+        self.cache.get.return_value = None
+        self.cache.try_acquire.return_value = True
         for target, kwargs in (
+            ("src.api.dependencies.assistant.assistant_cache", {"new": self.cache}),
+            (
+                "src.api.dependencies.assistant.assistant_rate_limiter.check_sliding",
+                {"new": self.quota},
+            ),
             (
                 "src.integrations.llm.factory.GigaChat",
                 {"return_value": self.model},
@@ -178,7 +191,90 @@ class AssistantApiTests(TestCase):
             with self.subTest(headers=headers):
                 self.assertEqual(self.ask(headers=headers).status_code, 401)
         self.create_model.assert_not_called()
+        self.quota.assert_not_awaited()
         self.bound.ainvoke.assert_not_awaited()
+
+    def test_quota_returns_429_before_creating_the_model(self):
+        self.quota.return_value = RateLimitDecision(False, 16)
+        response = self.ask()
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["Retry-After"], "16")
+        self.assertEqual(response.json()["detail"]["code"], "rate_limited")
+        self.quota.assert_awaited_once_with(
+            "default-client", RateLimit("assistant", 20)
+        )
+        self.create_model.assert_not_called()
+        self.cache.get.assert_not_awaited()
+
+    def test_quota_returns_503_when_redis_is_unavailable(self):
+        self.quota.side_effect = ConnectionError("Redis unavailable")
+        self.assertEqual(self.ask().status_code, 503)
+        self.create_model.assert_not_called()
+        self.cache.get.assert_not_awaited()
+
+    def test_repeat_uses_cached_answer_and_still_consumes_quota(self):
+        stored = {}
+
+        async def finish(key, owner, result):
+            stored[key] = result
+
+        self.cache.get.side_effect = stored.get
+        self.cache.finish.side_effect = finish
+
+        first = self.ask()
+        second = self.ask()
+
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        fresh = first.json()
+        self.assertFalse(fresh["cached"])
+        self.assertIsNotNone(fresh["as_of"])
+        self.assertEqual(second.json(), {**fresh, "cached": True})
+        self.assertEqual(self.quota.await_count, 2)
+        self.create_model.assert_called_once()
+        self.bound.ainvoke.assert_awaited_once()
+
+    def test_cache_error_after_quota_still_allows_fresh_answer(self):
+        self.cache.get.side_effect = ConnectionError("Cache unavailable")
+        response = self.ask()
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["cached"])
+        self.bound.ainvoke.assert_awaited_once()
+        self.cache.try_acquire.assert_not_awaited()
+
+    def test_rechecks_cache_after_acquiring_the_lease(self):
+        first = self.ask()
+        self.assertEqual(first.status_code, 200)
+        cached = self.cache.finish.await_args.args[2]
+        self.cache.get.side_effect = [None, cached]
+
+        second = self.ask()
+
+        self.assertEqual(second.json(), {**first.json(), "cached": True})
+        self.create_model.assert_called_once()
+        self.assertIsNone(self.cache.finish.await_args.args[2])
+
+    def test_waiting_for_a_cached_answer_times_out_without_creating_a_model(self):
+        self.cache.try_acquire.return_value = False
+        with patch.object(settings, "assistant_timeout_seconds", 0.01):
+            response = self.ask()
+        self.assertEqual(response.status_code, 504)
+        self.create_model.assert_not_called()
+        self.cache.finish.assert_not_awaited()
+
+    def test_local_and_key_requests_use_separate_quota_buckets(self):
+        self.assertEqual(self.ask().status_code, 200)
+        with (
+            patch.object(settings, "assistant_local_enabled", True),
+            TestClient(
+                self.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
+            ) as client,
+        ):
+            response = client.post("/api/v1/assistant/ask", json={"question": "ID 1?"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [call.args[0] for call in self.quota.await_args_list],
+            ["default-client", "local"],
+        )
 
     def test_invalid_questions_do_not_call_model(self):
         for payload in (
@@ -220,6 +316,8 @@ class AssistantApiTests(TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private", response.text)
         self.model._client.aclose.assert_awaited_once()
+        self.cache.finish.assert_awaited_once()
+        self.assertIsNone(self.cache.finish.await_args.args[2])
 
     def test_timeout(self):
         self.bound.ainvoke.side_effect = httpx.ReadTimeout("private timeout")

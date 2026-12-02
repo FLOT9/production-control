@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from typing import cast
+from uuid import uuid4
 
 from redis.asyncio import Redis
 
@@ -30,6 +31,27 @@ end
 return 0
 """
 
+SLIDING_WINDOW_SCRIPT = """
+local key = KEYS[1]
+local window_ms = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local request_id = ARGV[3]
+
+local time = redis.call('TIME')
+local now_ms = tonumber(time[1]) * 1000
+    + math.floor(tonumber(time[2]) / 1000)
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms - window_ms)
+if redis.call('ZCARD', key) >= limit then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    return tonumber(oldest[2]) + window_ms - now_ms
+end
+
+redis.call('ZADD', key, now_ms, request_id)
+redis.call('PEXPIRE', key, window_ms)
+return 0
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class RateLimit:
@@ -41,6 +63,13 @@ class RateLimit:
 class RateLimitDecision:
     allowed: bool
     retry_after_seconds: int
+
+    @classmethod
+    def from_retry_ms(cls, retry_ms: int) -> "RateLimitDecision":
+        return cls(
+            allowed=retry_ms == 0,
+            retry_after_seconds=(retry_ms + 999) // 1000,
+        )
 
 
 class RedisRateLimiter:
@@ -71,8 +100,23 @@ class RedisRateLimiter:
                 *(str(limit.requests) for limit in limits),
             ),
         )
-        retry_ms = int(result)
-        return RateLimitDecision(
-            allowed=retry_ms == 0,
-            retry_after_seconds=(retry_ms + 999) // 1000,
+        return RateLimitDecision.from_retry_ms(int(result))
+
+    async def check_sliding(
+        self, client_id: str, limit: RateLimit
+    ) -> RateLimitDecision:
+        if limit.requests <= 0 or not limit.group:
+            raise ValueError("Rate limit group and positive limit are required")
+
+        result = await cast(
+            Awaitable[int],
+            self.client.eval(
+                SLIDING_WINDOW_SCRIPT,
+                1,
+                f"rate-limit:sliding:v1:{limit.group}:{client_id}",
+                str(self.window_seconds * 1000),
+                str(limit.requests),
+                uuid4().hex,
+            ),
         )
+        return RateLimitDecision.from_retry_ms(int(result))

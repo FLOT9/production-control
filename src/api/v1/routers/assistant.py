@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from src.api.dependencies.assistant import AssistantServiceDep
+from src.api.dependencies.assistant import AssistantClientDep, answer_assistant
 from src.api.v1.schemas.assistant import AssistantAskRequest, AssistantAskResponse
 
 router = APIRouter(prefix="/assistant", tags=["assistant"])
@@ -9,7 +9,7 @@ router = APIRouter(prefix="/assistant", tags=["assistant"])
 @router.post("/ask", response_model=AssistantAskResponse)
 async def ask_assistant(
     payload: AssistantAskRequest,
-    service: AssistantServiceDep,
+    client_id: AssistantClientDep,
 ) -> AssistantAskResponse:
-    result = await service.ask(payload.question)
+    result = await answer_assistant(payload.question, client_id)
     return AssistantAskResponse.model_validate(result)

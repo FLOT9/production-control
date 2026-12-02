@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 class FoundBatch(BaseModel):
@@ -86,3 +86,5 @@ class AssistantResult(BaseModel):
     data: AssistantData | None = None
     search: BatchSearchResult | None = None
     tools_called: list[str] = Field(default_factory=list)
+    cached: bool = False
+    as_of: AwareDatetime | None = None

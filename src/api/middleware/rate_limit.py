@@ -43,7 +43,11 @@ class RateLimitMiddleware:
             return
 
         path = scope["path"].rstrip("/")
-        if not path.startswith("/api/v1/") or scope["method"] not in WRITE_METHODS:
+        if (
+            path == "/api/v1/assistant/ask"
+            or not path.startswith("/api/v1/")
+            or scope["method"] not in WRITE_METHODS
+        ):
             await self.app(scope, receive, send)
             return
 

@@ -5,6 +5,9 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, model_validator
 
+# Increment when assistant tool schemas change.
+ASSISTANT_TOOL_SCHEMA_VERSION = "1"
+
 
 class BatchStatisticsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)

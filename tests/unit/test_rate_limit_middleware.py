@@ -71,6 +71,12 @@ class RateLimitMiddlewareTests(IsolatedAsyncioTestCase):
         self.limiter.check.assert_not_awaited()
         self.app.assert_awaited_once()
 
+    async def test_assistant_route_uses_its_own_quota(self) -> None:
+        for path in ("/api/v1/assistant/ask", "/api/v1/assistant/ask/"):
+            await self.middleware(self.scope | {"path": path}, self.receive, self.send)
+        self.limiter.check.assert_not_awaited()
+        self.assertEqual(self.app.await_count, 2)
+
     async def test_redis_outage_returns_503_before_body_processing(self) -> None:
         self.limiter.check.side_effect = ConnectionError("unavailable")
         await self.middleware(self.scope, self.receive, self.send)
