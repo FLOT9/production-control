@@ -7,6 +7,7 @@
   const spark = '<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m16 3 3.7 9.3L29 16l-9.3 3.7L16 29l-3.7-9.3L3 16l9.3-3.7L16 3Z"/></svg>';
   const labels = { answered: "Данные получены", not_found: "Партия не найдена", insufficient_data: "Нужно уточнение", needs_clarification: "Уточните дату", out_of_scope: "Вне темы" };
   const format = value => new Intl.NumberFormat("ru-RU").format(value);
+  const cachedAt = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" });
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -23,6 +24,13 @@
     if (message.result) bubble.append(el("span", `assistant-status ${message.result.status}`, labels[message.result.status] || "Ответ"));
     bubble.append(el("p", "assistant-answer", message.text));
     const result = message.result;
+    if (result?.cached === true) {
+      const stamp = result.as_of ? new Date(result.as_of) : null;
+      const note = stamp && Number.isFinite(stamp.getTime())
+        ? `Из кэша · ответ сформирован ${cachedAt.format(stamp)}`
+        : "Из кэша";
+      bubble.append(el("p", "assistant-sources assistant-cache-note", note));
+    }
     if (result?.status === "answered" && result.data) {
       const metrics = el("div", "assistant-metrics");
       for (const [label, field] of [["Всего изделий", "total"], ["Агрегировано", "aggregated"], ["Осталось", "remaining"]]) {

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from pydantic import SecretStr
 from redis.exceptions import ConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from src.api.exception_handlers import register_exception_handlers
 from src.api.v1.routers.assistant import router
@@ -260,6 +261,49 @@ class AssistantApiTests(TestCase):
         self.assertEqual(response.status_code, 504)
         self.create_model.assert_not_called()
         self.cache.finish.assert_not_awaited()
+
+    def test_waiting_for_a_cache_lease_uses_the_same_deadline_as_the_model(self):
+        response_message = self.bound.ainvoke.return_value
+        self.cache.try_acquire.side_effect = [False, True]
+
+        async def slow_model(_messages):
+            await asyncio.sleep(0.15)
+            return response_message
+
+        self.bound.ainvoke.side_effect = slow_model
+        with patch.object(settings, "assistant_timeout_seconds", 0.2):
+            response = self.ask()
+        self.assertEqual(response.status_code, 504)
+        self.bound.ainvoke.assert_awaited_once()
+
+    def test_lost_lease_reply_releases_owned_lock_before_fallback(self):
+        owners = {}
+
+        async def acquire(key, owner, *, lease_ms):
+            if key in owners:
+                return False
+            owners[key] = owner
+            if self.cache.try_acquire.await_count == 1:
+                raise RedisTimeoutError("SET applied but Redis reply was lost")
+            return True
+
+        async def finish(key, owner, _result):
+            if owners.get(key) == owner:
+                del owners[key]
+
+        self.cache.try_acquire.side_effect = acquire
+        self.cache.finish.side_effect = finish
+
+        first = self.ask()
+        self.assertEqual(first.status_code, 200)
+        key, owner = self.cache.try_acquire.await_args.args
+        self.cache.finish.assert_awaited_once_with(key, owner, None)
+        self.assertFalse(owners)
+
+        second = self.ask()
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(self.cache.try_acquire.await_count, 2)
+        self.assertFalse(owners)
 
     def test_local_and_key_requests_use_separate_quota_buckets(self):
         self.assertEqual(self.ask().status_code, 200)

@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 assistant_rate_limiter = RedisRateLimiter(redis_client, window_seconds=60)
 assistant_cache = AssistantCache(redis_client)
+cache_cleanup_tasks: set[asyncio.Task[None]] = set()
 
 
 async def verify_assistant_key(
@@ -116,6 +117,25 @@ async def _answer_fresh(question: str, *, now: datetime) -> AssistantResult:
     return result.model_copy(update={"as_of": datetime.now(UTC)})
 
 
+async def _finish_cache_fill(
+    key: str, owner: str, result: AssistantResult | None = None
+) -> None:
+    try:
+        await assistant_cache.finish(key, owner, result)
+    except RedisError:
+        logger.warning("Cannot finish assistant cache fill", exc_info=True)
+
+
+def _start_cache_cleanup(
+    key: str, owner: str, result: AssistantResult | None = None
+) -> asyncio.Task[None]:
+    # Keep the task alive even if the request has already timed out.
+    task = asyncio.create_task(_finish_cache_fill(key, owner, result))
+    cache_cleanup_tasks.add(task)
+    task.add_done_callback(cache_cleanup_tasks.discard)
+    return task
+
+
 async def answer_assistant(question: str, client_id: str) -> AssistantResult:
     now = datetime.now(UTC)
     timezone = settings.production_timezone
@@ -130,36 +150,49 @@ async def answer_assistant(question: str, client_id: str) -> AssistantResult:
     )
     owner = uuid4().hex
     lease_ms = (settings.assistant_timeout_seconds + 5) * 1000
+    may_own_lease = False
+    result = None
 
     try:
         async with asyncio.timeout(settings.assistant_timeout_seconds):
-            while True:
-                cached = await assistant_cache.get(key)
+            try:
+                try:
+                    while True:
+                        cached = await assistant_cache.get(key)
+                        if cached is not None:
+                            return cached.model_copy(update={"cached": True})
+                        # Redis may store the lease even if the reply is lost.
+                        may_own_lease = True
+                        if await assistant_cache.try_acquire(
+                            key, owner, lease_ms=lease_ms
+                        ):
+                            break
+                        may_own_lease = False
+                        await asyncio.sleep(0.1)
+                except RedisError:
+                    logger.warning("Assistant cache is unavailable", exc_info=True)
+                    if may_own_lease:
+                        await _finish_cache_fill(key, owner)
+                        may_own_lease = False
+                    return await _answer_fresh(question, now=now)
+
+                # Another request may have published between GET and SET NX.
+                try:
+                    cached = await assistant_cache.get(key)
+                except RedisError:
+                    logger.warning("Cannot recheck assistant cache", exc_info=True)
+                    cached = None
                 if cached is not None:
                     return cached.model_copy(update={"cached": True})
-                if await assistant_cache.try_acquire(key, owner, lease_ms=lease_ms):
-                    break
-                await asyncio.sleep(0.1)
-    except RedisError:
-        logger.warning("Assistant cache is unavailable", exc_info=True)
-        return await _answer_fresh(question, now=now)
+                result = await _answer_fresh(question, now=now)
+                return result
+            except asyncio.CancelledError:
+                if may_own_lease:
+                    _start_cache_cleanup(key, owner)
+                    may_own_lease = False
+                raise
+            finally:
+                if may_own_lease:
+                    await asyncio.shield(_start_cache_cleanup(key, owner, result))
     except TimeoutError as error:
         raise AssistantTimeoutError() from error
-
-    result = None
-    try:
-        # Another request may have published between GET and SET NX.
-        try:
-            cached = await assistant_cache.get(key)
-        except RedisError:
-            logger.warning("Cannot recheck assistant cache", exc_info=True)
-            cached = None
-        if cached is not None:
-            return cached.model_copy(update={"cached": True})
-        result = await _answer_fresh(question, now=now)
-        return result
-    finally:
-        try:
-            await assistant_cache.finish(key, owner, result)
-        except RedisError:
-            logger.warning("Cannot finish assistant cache fill", exc_info=True)
