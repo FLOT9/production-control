@@ -67,12 +67,14 @@ ERROR_STATUS_CODES: dict[type[Exception], int] = {
 
 
 async def domain_error_handler(
-    _request: Request,
+    request: Request,
     exc: Exception,
 ) -> JSONResponse:
+    trace_id = getattr(request.state, "assistant_trace_id", None)
     return JSONResponse(
         status_code=ERROR_STATUS_CODES[type(exc)],
         content={"detail": str(exc)},
+        headers={"X-Trace-ID": trace_id} if trace_id is not None else None,
     )
 
 

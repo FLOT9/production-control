@@ -248,6 +248,8 @@ class AssistantApiTests(TestCase):
         first_id = fresh.pop("trace_id")
         second_id = cached_response.pop("trace_id")
         self.assertNotEqual(first_id, second_id)
+        self.assertEqual(first.headers["X-Trace-ID"], first_id)
+        self.assertEqual(second.headers["X-Trace-ID"], second_id)
         self.assertEqual(cached_response, {**fresh, "cached": True})
         self.assertEqual(
             [record["trace_id"] for record in records], [first_id, second_id]
@@ -391,9 +393,12 @@ class AssistantApiTests(TestCase):
 
     def test_provider_failure_is_sanitized(self):
         self.bound.ainvoke.side_effect = httpx.ConnectError("private provider details")
-        response = self.ask()
+        with capture_assistant_requests() as records:
+            response = self.ask()
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private", response.text)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(response.headers["X-Trace-ID"], records[0]["trace_id"])
         self.model._client.aclose.assert_awaited_once()
         self.cache.finish.assert_awaited_once()
         self.assertIsNone(self.cache.finish.await_args.args[2])
@@ -403,9 +408,10 @@ class AssistantApiTests(TestCase):
         with capture_assistant_requests() as records:
             response = self.ask()
         self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.json(), {"detail": "Истекло время обработки вопроса"})
         self.assertEqual(len(records), 1)
         record = records[0]
-        self.assertTrue(record["trace_id"])
+        self.assertEqual(response.headers["X-Trace-ID"], record["trace_id"])
         self.assertEqual(record["outcome"], "timeout")
         self.assertEqual(record["error_type"], "AssistantTimeoutError")
         self.assertGreaterEqual(record["duration_ms"], 0)
