@@ -10,3 +10,4 @@ class AssistantAskRequest(BaseModel):
 
 class AssistantAskResponse(AssistantResult):
     model_config = ConfigDict(from_attributes=True)
+    trace_id: str

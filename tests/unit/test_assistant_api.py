@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 from types import SimpleNamespace
 from unittest import TestCase
@@ -9,6 +9,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from loguru import logger
 from pydantic import SecretStr
 from redis.exceptions import ConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -20,6 +21,19 @@ from src.domain.exceptions.batch import BatchNotFoundError
 from src.domain.exceptions.work_center import WorkCenterNotFoundError
 from src.storage.assistant_cache import AssistantCache
 from src.storage.rate_limiter import RateLimit, RateLimitDecision
+
+
+@contextmanager
+def capture_assistant_requests():
+    records = []
+    sink_id = logger.add(
+        lambda message: records.append(message.record["extra"]),
+        filter=lambda record: record["extra"].get("event") == "assistant_request",
+    )
+    try:
+        yield records
+    finally:
+        logger.remove(sink_id)
 
 
 class AssistantApiTests(TestCase):
@@ -222,14 +236,32 @@ class AssistantApiTests(TestCase):
         self.cache.get.side_effect = stored.get
         self.cache.finish.side_effect = finish
 
-        first = self.ask()
-        second = self.ask()
+        with capture_assistant_requests() as records:
+            first = self.ask()
+            second = self.ask()
 
         self.assertEqual((first.status_code, second.status_code), (200, 200))
         fresh = first.json()
+        cached_response = second.json()
         self.assertFalse(fresh["cached"])
         self.assertIsNotNone(fresh["as_of"])
-        self.assertEqual(second.json(), {**fresh, "cached": True})
+        first_id = fresh.pop("trace_id")
+        second_id = cached_response.pop("trace_id")
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(cached_response, {**fresh, "cached": True})
+        self.assertEqual(
+            [record["trace_id"] for record in records], [first_id, second_id]
+        )
+        self.assertEqual([record["outcome"] for record in records], ["answered"] * 2)
+        self.assertEqual([record["cached"] for record in records], [False, True])
+        self.assertEqual(
+            [record["executed_tools"] for record in records],
+            [["get_batch_statistics"], []],
+        )
+        for record in records:
+            self.assertGreaterEqual(record["duration_ms"], 0)
+            self.assertNotIn("question", record)
+            self.assertNotIn("api_key", record)
         self.assertEqual(self.quota.await_count, 2)
         self.create_model.assert_called_once()
         self.bound.ainvoke.assert_awaited_once()
@@ -250,7 +282,10 @@ class AssistantApiTests(TestCase):
 
         second = self.ask()
 
-        self.assertEqual(second.json(), {**first.json(), "cached": True})
+        fresh = first.json()
+        cached_response = second.json()
+        self.assertNotEqual(fresh.pop("trace_id"), cached_response.pop("trace_id"))
+        self.assertEqual(cached_response, {**fresh, "cached": True})
         self.create_model.assert_called_once()
         self.assertIsNone(self.cache.finish.await_args.args[2])
 
@@ -365,7 +400,16 @@ class AssistantApiTests(TestCase):
 
     def test_timeout(self):
         self.bound.ainvoke.side_effect = httpx.ReadTimeout("private timeout")
-        self.assertEqual(self.ask().status_code, 504)
+        with capture_assistant_requests() as records:
+            response = self.ask()
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertTrue(record["trace_id"])
+        self.assertEqual(record["outcome"], "timeout")
+        self.assertEqual(record["error_type"], "AssistantTimeoutError")
+        self.assertGreaterEqual(record["duration_ms"], 0)
+        self.assertNotIn("private timeout", str(record))
 
     def test_total_deadline(self):
         async def slow_model(_messages):
